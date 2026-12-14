@@ -14,18 +14,18 @@ import java.util.Locale
 import java.util.zip.CRC32
 
 object FileOps {
-    private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+    private val arDateFmt = SimpleDateFormat("d MMMM، h:mm a", Locale("ar", "EG"))
 
     fun formatSize(bytes: Long): String {
-        if (bytes < 1024L) return "$bytes B"
+        if (bytes < 1024L) return "${bytes}B"
         val kb = bytes / 1024.0
-        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        if (kb < 1024.0) return String.format(Locale.US, "%.0fKB", kb)
         val mb = kb / 1024.0
-        if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
-        return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        if (mb < 1024.0) return String.format(Locale.US, "%.0fMB", mb)
+        return String.format(Locale.US, "%.1fGB", mb / 1024.0)
     }
 
-    fun formatDate(millis: Long): String = dateFmt.format(Date(millis))
+    fun formatDate(millis: Long): String = arDateFmt.format(Date(millis))
 
     fun listSorted(
         dir: File,
@@ -58,25 +58,27 @@ object FileOps {
         sortField: SortField,
         ascending: Boolean,
         searchQuery: String,
+        searchContent: Boolean = false,
         maxDepth: Int = 6
     ): List<TreeRowItem> {
         if (searchQuery.isNotBlank()) {
             val results = mutableListOf<TreeRowItem>()
-            searchRecursive(rootDir, searchQuery.trim().lowercase(Locale.ROOT), showHidden, results, 300)
+            searchRecursive(rootDir, searchQuery.trim().lowercase(Locale.ROOT), showHidden, searchContent, results, 300)
             return results
         }
         val out = mutableListOf<TreeRowItem>()
-        fun walk(dir: File, depth: Int) {
+        fun walk(dir: File, depth: Int, activeGroup: String?) {
             val children = listSorted(dir, showHidden, sortField, ascending)
             for (child in children) {
                 val isExp = child.isDirectory && expandedPaths.contains(child.absolutePath)
-                out.add(TreeRowItem(file = child, depth = depth, isExpanded = isExp))
+                val grp = activeGroup ?: (if (isExp) child.absolutePath else null)
+                out.add(TreeRowItem(file = child, depth = depth, isExpanded = isExp, groupRootPath = grp))
                 if (isExp && depth < maxDepth) {
-                    walk(child, depth + 1)
+                    walk(child, depth + 1, grp)
                 }
             }
         }
-        walk(rootDir, 0)
+        walk(rootDir, 0, null)
         return out
     }
 
@@ -84,6 +86,7 @@ object FileOps {
         dir: File,
         query: String,
         showHidden: Boolean,
+        searchContent: Boolean,
         out: MutableList<TreeRowItem>,
         limit: Int
     ) {
@@ -92,13 +95,65 @@ object FileOps {
         for (f in files) {
             if (out.size >= limit) return
             if (!showHidden && f.name.startsWith(".")) continue
-            if (f.name.lowercase(Locale.ROOT).contains(query)) {
+            var matched = f.name.lowercase(Locale.ROOT).contains(query)
+            if (!matched && searchContent && f.isFile && f.length() in 1..(512 * 1024) &&
+                f.extension.lowercase() in setOf("txt", "md", "json", "xml", "kt", "java", "py", "js", "html", "css", "log", "csv", "ini", "yml", "sh", "srt")
+            ) {
+                matched = try { f.readText(Charsets.UTF_8).lowercase(Locale.ROOT).contains(query) } catch (_: Exception) { false }
+            }
+            if (matched) {
                 out.add(TreeRowItem(file = f, depth = 0, isExpanded = false))
             }
             if (f.isDirectory && f.canRead()) {
-                searchRecursive(f, query, showHidden, out, limit)
+                searchRecursive(f, query, showHidden, searchContent, out, limit)
             }
         }
+    }
+
+    fun findDuplicates(rootDir: File, maxFiles: Int = 4000): List<DuplicateGroup> {
+        val bySize = mutableMapOf<Long, MutableList<File>>()
+        var scanned = 0
+        val stack = ArrayDeque<File>()
+        stack.add(rootDir)
+        while (stack.isNotEmpty() && scanned < maxFiles) {
+            val cur = stack.removeLast()
+            val list = cur.listFiles() ?: continue
+            for (f in list) {
+                if (f.isDirectory) {
+                    if (!f.name.startsWith(".") && f.canRead()) stack.add(f)
+                } else if (f.length() > 0L) {
+                    scanned++
+                    bySize.getOrPut(f.length()) { mutableListOf() }.add(f)
+                }
+                if (scanned >= maxFiles) break
+            }
+        }
+        val groups = mutableListOf<DuplicateGroup>()
+        for ((size, candidates) in bySize) {
+            if (candidates.size < 2) continue
+            val byHash = mutableMapOf<String, MutableList<File>>()
+            for (c in candidates) {
+                val h = try { quickSha256(c) } catch (_: Exception) { continue }
+                byHash.getOrPut(h) { mutableListOf() }.add(c)
+            }
+            for ((hash, dupes) in byHash) {
+                if (dupes.size >= 2) groups.add(DuplicateGroup(hash, size, dupes))
+            }
+        }
+        return groups.sortedByDescending { it.sizeBytes * (it.files.size - 1) }
+    }
+
+    private fun quickSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        FileInputStream(file).use { fis ->
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun copyRecursive(src: File, destDir: File): Boolean {
@@ -133,16 +188,14 @@ object FileOps {
         var updated = 0
         var skipped = 0
         val errors = mutableListOf<String>()
-
         fun syncOneWay(src: File, dst: File) {
             if (!dst.exists()) dst.mkdirs()
             val items = src.listFiles() ?: return
             for (item in items) {
                 val out = File(dst, item.name)
                 try {
-                    if (item.isDirectory) {
-                        syncOneWay(item, out)
-                    } else if (!out.exists()) {
+                    if (item.isDirectory) syncOneWay(item, out)
+                    else if (!out.exists()) {
                         item.copyTo(out, overwrite = true)
                         out.setLastModified(item.lastModified())
                         copied++
@@ -151,22 +204,15 @@ object FileOps {
                             item.copyTo(out, overwrite = true)
                             out.setLastModified(item.lastModified())
                             updated++
-                        } else {
-                            skipped++
-                        }
-                    } else {
-                        skipped++
-                    }
+                        } else skipped++
+                    } else skipped++
                 } catch (e: Exception) {
                     errors.add("${item.name}: ${e.message}")
                 }
             }
         }
-
         syncOneWay(sourceDir, targetDir)
-        if (twoWay) {
-            syncOneWay(targetDir, sourceDir)
-        }
+        if (twoWay) syncOneWay(targetDir, sourceDir)
         return SyncReport(copied, updated, skipped, errors)
     }
 

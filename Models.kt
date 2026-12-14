@@ -7,31 +7,32 @@ import java.util.UUID
 object XploreColors {
     val BgRoot = Color(0xFF000000)
     val BgPane = Color(0xFF000000)
-    val BgHeader = Color(0xFF141619)
-    val PathBarGrey = Color(0xFF565A60)
-    val BgTabInactive = Color(0xFF121417)
+    val BgHeader = Color(0xFF0D0F12)
+    val PathBarGrey = Color(0xFF5D6167)
+    val BgTabInactive = Color(0xFF101215)
     val BgTabActive = Color(0xFF23272D)
     val BgCenterBar = Color(0xFF000000)
-    val BgRowSelected = Color(0xFF182430)
+    val BgRowSelected = Color(0xFF14212D)
     val Gold = Color(0xFFE5A93B)
     val GoldSoft = Color(0xFFF3C669)
     val Cyan = Color(0xFF29B6F6)
-    val TreeBlue = Color(0xFF00AEEF)
+    val TreeBlue = Color(0xFF00A8F3)
     val PaneArrowBlue = Color(0xFF2162E6)
-    val OrangeFrame = Color(0xFFE07A18)
-    val StorageBarFill = Color(0xFF6AD5C8)
-    val StorageBarTrack = Color(0xFF2B3036)
-    val CheckDim = Color(0xFF33373D)
+    val OrangeFrame = Color(0xFFE27C17)
+    val OrangeConnector = Color(0xFF8C5319)
+    val StorageBarFill = Color(0xFF6CD6C8)
+    val StorageBarTrack = Color(0xFF2C3137)
+    val CheckDim = Color(0xFF34383E)
     val ExtMuted = Color(0xFF9EA4AD)
-    val FolderAmber = Color(0xFFE6A23C)
-    val ZipOrange = Color(0xFF3FA9F5)
-    val ApkGreen = Color(0xFF76C043)
+    val FolderAmber = Color(0xFFE5A93B)
+    val ZipBlue = Color(0xFF3DA5F4)
+    val ApkGreen = Color(0xFF79C142)
     val MediaPink = Color(0xFFE86A92)
     val Purple = Color(0xFF9B7BFF)
     val TextPrimary = Color(0xFFFFFFFF)
     val TextSecondary = Color(0xFF9CA3AF)
-    val Border = Color(0xFF262A30)
-    val Danger = Color(0xFFD9383A)
+    val Border = Color(0xFF25292F)
+    val Danger = Color(0xFFD63232)
 }
 
 enum class SortField(val labelAr: String) {
@@ -46,7 +47,8 @@ enum class PaneSide { LEFT, RIGHT }
 enum class RemoteProtocol(val label: String, val defaultPort: Int) {
     SMB("SMB2 / LAN", 445),
     FTP("FTP", 21),
-    SFTP("SFTP / SSH", 22)
+    SFTP("SFTP / SSH", 22),
+    WEBDAV("WebDAV / Cloud", 443)
 }
 
 data class RemoteEntry(
@@ -56,21 +58,28 @@ data class RemoteEntry(
     val size: Long
 )
 
+data class DiscoveredHost(
+    val ip: String,
+    val services: List<String>
+)
+
 data class TabState(
     val id: String = UUID.randomUUID().toString(),
     val path: String,
-    val title: String = File(path).name.ifBlank { "/" },
+    val title: String = File(path).name.ifBlank { "Root" },
     val expandedPaths: Set<String> = emptySet(),
     val selectedPaths: Set<String> = emptySet(),
     val zipBrowseFile: String? = null,
     val zipInnerDir: String = "",
-    val searchQuery: String = ""
+    val searchQuery: String = "",
+    val searchContent: Boolean = false
 )
 
 data class TreeRowItem(
     val file: File,
     val depth: Int,
     val isExpanded: Boolean,
+    val groupRootPath: String? = null,
     val isZipEntry: Boolean = false,
     val zipEntryName: String = "",
     val zipEntrySize: Long = 0L,
@@ -92,6 +101,12 @@ data class DiskNode(
     val isDir: Boolean
 )
 
+data class DuplicateGroup(
+    val sha256: String,
+    val sizeBytes: Long,
+    val files: List<File>
+)
+
 data class SyncReport(
     val copiedCount: Int,
     val updatedCount: Int,
@@ -108,6 +123,7 @@ sealed class ActiveOverlay {
     data class MediaViewer(val file: File, val isVideo: Boolean) : ActiveOverlay()
     data class SqliteViewer(val file: File) : ActiveOverlay()
     data class DiskMap(val dir: File) : ActiveOverlay()
+    data class DuplicateFinder(val dir: File) : ActiveOverlay()
     data object AppManager : ActiveOverlay()
     data class ServersPanel(val rootDir: File) : ActiveOverlay()
     data class NetworkHub(val localDir: File) : ActiveOverlay()

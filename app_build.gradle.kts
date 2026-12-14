@@ -12,8 +12,8 @@ android {
         applicationId = "com.xplore.multitab"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0-Full"
+        versionCode = 3
+        versionName = "3.0.0-Parity"
     }
 
     buildTypes {
@@ -71,8 +71,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Network protocols: SMB2/3, FTP/FTPS, SFTP/SSH
+    // Network protocols + Archive formats (SMB2/3, FTP, SFTP/SSH, TAR/GZ/ZIP)
     implementation("com.hierynomus:smbj:0.13.0")
     implementation("commons-net:commons-net:3.11.1")
     implementation("com.github.mwiede:jsch:0.2.19")
+    implementation("org.apache.commons:commons-compress:1.27.1")
 }

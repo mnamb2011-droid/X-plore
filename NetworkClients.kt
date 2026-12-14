@@ -15,10 +15,92 @@ import org.apache.commons.net.ftp.FTPClient
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import java.util.Base64
 import java.util.EnumSet
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 object NetworkClients {
-    // --- SMB2 / SMB3 ---
+    fun scanLanSubnet(localIp: String): List<DiscoveredHost> {
+        if (!localIp.contains('.')) return emptyList()
+        val prefix = localIp.substringBeforeLast('.')
+        val pool = Executors.newFixedThreadPool(24)
+        val probePorts = listOf(445 to "SMB2", 21 to "FTP", 2121 to "FTP:2121", 22 to "SSH/SFTP", 8080 to "HTTP:8080")
+        return try {
+            val tasks = (1..254).map { hostByte ->
+                Callable<DiscoveredHost?> {
+                    val ip = "$prefix.$hostByte"
+                    val open = mutableListOf<String>()
+                    for ((port, label) in probePorts) {
+                        try {
+                            Socket().use { s ->
+                                s.connect(InetSocketAddress(ip, port), 160)
+                                open.add(label)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (open.isNotEmpty()) DiscoveredHost(ip, open) else null
+                }
+            }
+            pool.invokeAll(tasks).mapNotNull { try { it.get() } catch (_: Exception) { null } }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    fun listWebDav(baseUrl: String, user: String, pass: String, relPath: String): List<RemoteEntry> {
+        val cleanBase = baseUrl.trimEnd('/')
+        val urlStr = if (relPath.isBlank() || relPath == "/") "$cleanBase/" else "$cleanBase/${relPath.trim('/')}/"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "PROPFIND"
+            connectTimeout = 8000
+            readTimeout = 8000
+            setRequestProperty("Depth", "1")
+            if (user.isNotBlank()) {
+                val tok = Base64.getEncoder().encodeToString("$user:$pass".toByteArray(Charsets.UTF_8))
+                setRequestProperty("Authorization", "Basic $tok")
+            }
+        }
+        val xml = conn.inputStream.bufferedReader().readText()
+        conn.disconnect()
+        val hrefRegex = Regex("<(?:[a-zA-Z0-9]+:)?href>([^<]+)</(?:[a-zA-Z0-9]+:)?href>")
+        val seen = linkedSetOf<String>()
+        val results = mutableListOf<RemoteEntry>()
+        for (m in hrefRegex.findAll(xml)) {
+            val raw = m.groupValues[1].trimEnd('/')
+            val name = raw.substringAfterLast('/')
+            if (name.isBlank() || name == cleanBase.substringAfterLast('/') || !seen.add(raw)) continue
+            val isDir = m.groupValues[1].endsWith("/")
+            results.add(RemoteEntry(name, raw, isDir, 0L))
+        }
+        return results.sortedWith(compareBy<RemoteEntry>({ !it.isDir }, { it.name.lowercase() }))
+    }
+
+    fun downloadWebDav(baseUrl: String, user: String, pass: String, remotePath: String, destDir: File): File {
+        val targetUrl = if (remotePath.startsWith("http")) remotePath else {
+            val uri = URL(baseUrl)
+            "${uri.protocol}://${uri.authority}/${remotePath.trimStart('/')}"
+        }
+        val outFile = File(destDir, targetUrl.substringAfterLast('/'))
+        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8000
+            if (user.isNotBlank()) {
+                val tok = Base64.getEncoder().encodeToString("$user:$pass".toByteArray(Charsets.UTF_8))
+                setRequestProperty("Authorization", "Basic $tok")
+            }
+        }
+        conn.inputStream.use { inp ->
+            FileOutputStream(outFile).use { out -> inp.copyTo(out, 64 * 1024) }
+        }
+        conn.disconnect()
+        return outFile
+    }
+
     fun listSmb(host: String, shareName: String, user: String, pass: String, path: String): List<RemoteEntry> {
         SMBClient().use { client ->
             client.connect(host).use { conn ->
@@ -31,12 +113,7 @@ object NetworkClients {
                             .map { info ->
                                 val isDir = (info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
                                 val nextPath = if (clean.isEmpty()) info.fileName else "$clean\\${info.fileName}"
-                                RemoteEntry(
-                                    name = info.fileName,
-                                    fullPath = nextPath.replace('\\', '/'),
-                                    isDir = isDir,
-                                    size = info.endOfFile
-                                )
+                                RemoteEntry(info.fileName, nextPath.replace('\\', '/'), isDir, info.endOfFile)
                             }
                             .sortedWith(compareBy<RemoteEntry>({ !it.isDir }, { it.name.lowercase() }))
                     }
@@ -46,8 +123,7 @@ object NetworkClients {
     }
 
     fun downloadSmb(host: String, shareName: String, user: String, pass: String, remotePath: String, destDir: File): File {
-        val fileName = remotePath.replace('\\', '/').substringAfterLast('/')
-        val outFile = File(destDir, fileName)
+        val outFile = File(destDir, remotePath.replace('\\', '/').substringAfterLast('/'))
         SMBClient().use { client ->
             client.connect(host).use { conn ->
                 val auth = if (user.isBlank()) AuthenticationContext.guest() else AuthenticationContext(user, pass.toCharArray(), "")
@@ -97,7 +173,6 @@ object NetworkClients {
         }
     }
 
-    // --- FTP ---
     fun listFtp(host: String, port: Int, user: String, pass: String, path: String): List<RemoteEntry> {
         val ftp = FTPClient()
         try {
@@ -134,7 +209,6 @@ object NetworkClients {
         return outFile
     }
 
-    // --- SFTP & SSH Shell ---
     fun listSftp(host: String, port: Int, user: String, pass: String, path: String): List<RemoteEntry> {
         val session = JSch().getSession(user, host, port)
         session.setPassword(pass)
@@ -145,8 +219,7 @@ object NetworkClients {
             ch.connect(10000)
             val dir = path.ifBlank { "/" }
             val out = mutableListOf<RemoteEntry>()
-            val raw = ch.ls(dir)
-            for (item in raw) {
+            for (item in ch.ls(dir)) {
                 val entry = item as ChannelSftp.LsEntry
                 if (entry.filename == "." || entry.filename == "..") continue
                 val next = if (dir == "/") "/${entry.filename}" else "${dir.trimEnd('/')}/${entry.filename}"
