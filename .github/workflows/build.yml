@@ -29,6 +29,7 @@ jobs:
           cp -f ic_launcher.xml app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
 
           cp -f Models.kt app/src/main/java/com/xplore/multitab/Models.kt
+          cp -f XploreIcons.kt app/src/main/java/com/xplore/multitab/XploreIcons.kt
           cp -f FileOps.kt app/src/main/java/com/xplore/multitab/FileOps.kt
           cp -f ArchiveEngine.kt app/src/main/java/com/xplore/multitab/ArchiveEngine.kt
           cp -f VaultEngine.kt app/src/main/java/com/xplore/multitab/VaultEngine.kt
