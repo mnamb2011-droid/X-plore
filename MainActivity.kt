@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
@@ -21,19 +22,27 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -42,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 class MainActivity : FragmentActivity() {
     private val legacyPermLauncher = registerForActivityResult(
@@ -53,7 +63,7 @@ class MainActivity : FragmentActivity() {
         ensureStoragePermission()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
-                primary = XploreColors.Gold,
+                primary = XploreColors.OrangeFrame,
                 secondary = XploreColors.Cyan,
                 background = XploreColors.BgRoot,
                 surface = XploreColors.BgPane
@@ -83,6 +93,25 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+private data class StorageStats(val freeGb: Long, val totalGb: Long, val usedRatio: Float, val dirsCount: Int, val filesCount: Int)
+
+private fun readStorageStats(path: String): StorageStats {
+    return try {
+        val st = StatFs(path)
+        val total = st.totalBytes.coerceAtLeast(1L)
+        val free = st.availableBytes.coerceAtLeast(0L)
+        val totalGb = total / (1024L * 1024L * 1024L)
+        val freeGb = free / (1024L * 1024L * 1024L)
+        val usedRatio = ((total - free).toFloat() / total.toFloat()).coerceIn(0.02f, 1f)
+        val children = File(path).listFiles()
+        val dirs = children?.count { it.isDirectory } ?: 0
+        val files = children?.count { it.isFile } ?: 0
+        StorageStats(freeGb, totalGb, usedRatio, dirs, files)
+    } catch (_: Exception) {
+        StorageStats(0, 0, 0.5f, 0, 0)
+    }
+}
+
 @Composable
 fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
     val context = LocalContext.current
@@ -92,7 +121,7 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
 
     var leftTabs by remember {
         mutableStateOf(listOf(
-            TabState(path = rootStorage, title = "التخزين الداخلي"),
+            TabState(path = rootStorage, title = "ذاكرة الجهاز"),
             TabState(path = "$rootStorage/Download", title = "التنزيلات")
         ))
     }
@@ -105,7 +134,8 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
     var leftActiveIdx by remember { mutableIntStateOf(0) }
     var rightActiveIdx by remember { mutableIntStateOf(0) }
     var activeSide by remember { mutableStateOf(PaneSide.LEFT) }
-    var dualPaneMode by remember { mutableStateOf(true) }
+    // Classic X-plore Portrait mode: 1 full-width pane + right action bar (toggleable to split dual-pane!)
+    var splitDualMode by remember { mutableStateOf(false) }
 
     var showHidden by remember { mutableStateOf(false) }
     var sortField by remember { mutableStateOf(SortField.NAME) }
@@ -115,6 +145,7 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
     var busyMessage by remember { mutableStateOf<String?>(null) }
 
     var showNewFolderDialog by remember { mutableStateOf(false) }
+    var showNewTextFileDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf<File?>(null) }
     var showDeleteConfirm by remember { mutableStateOf<List<File>?>(null) }
     var showBookmarksDialog by remember { mutableStateOf(false) }
@@ -142,7 +173,8 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
     fun addNewTab(side: PaneSide, path: String = rootStorage) {
         val f = File(path)
         val validPath = if (f.exists() && f.isDirectory) f.absolutePath else rootStorage
-        val newTab = TabState(path = validPath, title = File(validPath).name.ifBlank { "/" })
+        val label = if (validPath == rootStorage) "ذاكرة الجهاز" else File(validPath).name.ifBlank { "Root" }
+        val newTab = TabState(path = validPath, title = label)
         val list = getTabs(side) + newTab
         setTabs(side, list)
         setIdx(side, list.lastIndex)
@@ -151,7 +183,7 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
 
     fun closeTab(side: PaneSide, index: Int) {
         val list = getTabs(side).toMutableList()
-        if (list.size <= 1) { toast("يجب بقاء صفحة واحدة على الأقل في اللوح"); return }
+        if (list.size <= 1) { toast("يجب بقاء صفحة واحدة على الأقل"); return }
         list.removeAt(index)
         setTabs(side, list)
         if (getIdx(side) >= list.size) setIdx(side, list.lastIndex)
@@ -161,6 +193,20 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
     val oppositeSide = if (activeSide == PaneSide.LEFT) PaneSide.RIGHT else PaneSide.LEFT
     val oppositeTab = getTabs(oppositeSide)[getIdx(oppositeSide)]
     fun selectedFilesInActive(): List<File> = activeTab.selectedPaths.map { File(it) }.filter { it.exists() }
+
+    fun navigateUp(side: PaneSide) {
+        val tab = getTabs(side)[getIdx(side)]
+        if (tab.zipBrowseFile != null) {
+            if (tab.zipInnerDir.isEmpty()) updateActiveTab(side) { it.copy(zipBrowseFile = null, zipInnerDir = "") }
+            else updateActiveTab(side) { it.copy(zipInnerDir = tab.zipInnerDir.trimEnd('/').substringBeforeLast('/', "")) }
+        } else {
+            val parent = File(tab.path).parentFile
+            if (parent != null && parent.canRead()) {
+                val lbl = if (parent.absolutePath == rootStorage) "ذاكرة الجهاز" else parent.name.ifBlank { "Root" }
+                updateActiveTab(side) { it.copy(path = parent.absolutePath, title = lbl, selectedPaths = emptySet()) }
+            }
+        }
+    }
 
     fun openFileSmart(file: File) {
         if (ArchiveEngine.isZipLike(file)) {
@@ -209,7 +255,7 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
             return
         }
         val sources = selectedFilesInActive()
-        if (sources.isEmpty()) { toast("حدّد ملفات لضغطها ZIP أو افتح ملف ZIP لفكه"); return }
+        if (sources.isEmpty()) { toast("حدّد ملفات لإنشاء ZIP أو افتح ملف ZIP لفكه"); return }
         val destZip = File(File(oppositeTab.path), if (sources.size == 1) "${sources.first().nameWithoutExtension}.zip" else "archive_${System.currentTimeMillis() % 10000}.zip")
         busyMessage = "جارٍ إنشاء أرشيف ZIP..."
         scope.launch(Dispatchers.IO) {
@@ -225,29 +271,45 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
 
     Box(Modifier.fillMaxSize().background(XploreColors.BgRoot).statusBarsPadding().navigationBarsPadding()) {
         Column(Modifier.fillMaxSize()) {
-            // Top Luxury Bar
+            // Classic Pitch-Black X-plore Top Bar
             Row(
-                Modifier.fillMaxWidth().background(XploreColors.BgHeader).padding(horizontal = 8.dp, vertical = 6.dp),
+                Modifier.fillMaxWidth().background(XploreColors.BgRoot).padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("X-plore", color = XploreColors.Gold, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-                Spacer(Modifier.width(4.dp))
-                Text("Multi-Tab Pro", color = XploreColors.Cyan, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+                IconButton(onClick = { navigateUp(activeSide) }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "رجوع", tint = XploreColors.TextPrimary, modifier = Modifier.size(22.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                Text("X-plore", color = XploreColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                Spacer(Modifier.width(8.dp))
+                Surface(color = XploreColors.BgTabActive, shape = RoundedCornerShape(4.dp)) {
+                    Text(
+                        if (activeSide == PaneSide.LEFT) "لوح 1" else "لوح 2",
+                        color = XploreColors.OrangeFrame,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = { showSearchBar = !showSearchBar }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Search, "بحث", tint = if (showSearchBar) XploreColors.Cyan else XploreColors.TextPrimary, modifier = Modifier.size(19.dp))
+                IconButton(onClick = { showSearchBar = !showSearchBar }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.Search, "بحث", tint = if (showSearchBar) XploreColors.Cyan else XploreColors.TextPrimary, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = { showBookmarksDialog = true }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Star, "المفضلة", tint = XploreColors.Gold, modifier = Modifier.size(19.dp))
-                }
-                IconButton(onClick = { dualPaneMode = !dualPaneMode }, modifier = Modifier.size(32.dp)) {
-                    Icon(if (dualPaneMode) Icons.Default.ViewStream else Icons.Default.ViewColumn, "لوح/لوحين", tint = XploreColors.TextPrimary, modifier = Modifier.size(19.dp))
+                // Classic X-plore Dual-Pane Switch Button
+                IconButton(onClick = { activeSide = oppositeSide }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.SwapHoriz, "تبديل اللوح", tint = XploreColors.ApkGreen, modifier = Modifier.size(24.dp))
                 }
                 Box {
-                    IconButton(onClick = { showSortMenu = true }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.MoreVert, "المزيد", tint = XploreColors.TextPrimary, modifier = Modifier.size(19.dp))
+                    IconButton(onClick = { showSortMenu = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.MoreVert, "القائمة", tint = XploreColors.TextPrimary, modifier = Modifier.size(22.dp))
                     }
                     DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(if (splitDualMode) "عرض لوح واحد كامل (نمط X-plore)" else "عرض لوحين جنباً إلى جنب") },
+                            onClick = { splitDualMode = !splitDualMode; showSortMenu = false }
+                        )
+                        DropdownMenuItem(text = { Text("المفضلة (Bookmarks)") }, onClick = { showBookmarksDialog = true; showSortMenu = false })
+                        HorizontalDivider()
                         SortField.entries.forEach { sf ->
                             DropdownMenuItem(
                                 text = { Text("فرز حسب: ${sf.labelAr}" + if (sortField == sf) (if (sortAsc) " ↑" else " ↓") else "") },
@@ -256,18 +318,17 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
                         }
                         HorizontalDivider()
                         DropdownMenuItem(text = { Text(if (showHidden) "إخفاء الملفات المخفية" else "إظهار الملفات المخفية") }, onClick = { showHidden = !showHidden; showSortMenu = false })
-                        DropdownMenuItem(text = { Text("فتح جذر النظام / (Root)") }, onClick = { addNewTab(activeSide, "/"); showSortMenu = false })
                         DropdownMenuItem(text = { Text("منح صلاحية التخزين الكامل") }, onClick = { onRequestPermission(); showSortMenu = false })
                     }
                 }
             }
 
             if (showSearchBar) {
-                Row(Modifier.fillMaxWidth().background(XploreColors.BgPane).padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().background(XploreColors.BgHeader).padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = activeTab.searchQuery,
                         onValueChange = { q -> updateActiveTab(activeSide) { it.copy(searchQuery = q) } },
-                        placeholder = { Text("بحث داخل التبويب النشط...", fontSize = 12.sp) },
+                        placeholder = { Text("بحث في المجلد الحالي...", fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -279,11 +340,18 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
                 }
             }
 
+            // Main X-plore Layout: Active Pane (or Left+Right Split) + Iconic Right Vertical Action Bar
             Row(Modifier.weight(1f).fillMaxWidth()) {
-                if (dualPaneMode || activeSide == PaneSide.LEFT) {
-                    FilePaneSection(
-                        tabs = leftTabs, activeTabIdx = getIdx(PaneSide.LEFT), isActiveSide = activeSide == PaneSide.LEFT,
-                        showHidden = showHidden, sortField = sortField, sortAsc = sortAsc, refreshTick = refreshTick,
+                if (splitDualMode || activeSide == PaneSide.LEFT) {
+                    ClassicXplorePane(
+                        rootStorage = rootStorage,
+                        tabs = leftTabs,
+                        activeTabIdx = getIdx(PaneSide.LEFT),
+                        isActiveSide = activeSide == PaneSide.LEFT,
+                        showHidden = showHidden,
+                        sortField = sortField,
+                        sortAsc = sortAsc,
+                        refreshTick = refreshTick,
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         onFocusSide = { activeSide = PaneSide.LEFT },
                         onSelectTab = { idx -> leftActiveIdx = idx; activeSide = PaneSide.LEFT },
@@ -294,41 +362,52 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
                     )
                 }
 
-                XploreCenterActionBar(
+                // Iconic X-plore Vertical Action Bar (with big blue arrow to flip panes!)
+                ClassicXploreActionBar(
+                    activeSide = activeSide,
                     hasSelection = activeTab.selectedPaths.isNotEmpty(),
                     inZipMode = activeTab.zipBrowseFile != null,
-                    onCopy = { runFileTransfer(false) },
-                    onMove = { runFileTransfer(true) },
-                    onNewFolder = { showNewFolderDialog = true },
+                    onSwitchPane = { activeSide = oppositeSide },
+                    onUpDir = { navigateUp(activeSide) },
+                    onDiskMap = { activeOverlay = ActiveOverlay.DiskMap(File(activeTab.path)) },
                     onRename = {
                         val sel = selectedFilesInActive()
                         if (sel.size == 1) showRenameDialog = sel.first() else toast("حدّد عنصراً واحداً لإعادة التسمية")
                     },
+                    onCopy = { runFileTransfer(false) },
+                    onMove = { runFileTransfer(true) },
+                    onZip = { runZipAction() },
                     onDelete = {
                         val sel = selectedFilesInActive()
                         if (sel.isNotEmpty()) showDeleteConfirm = sel else toast("حدّد ملفات للحذف")
                     },
-                    onZip = { runZipAction() },
-                    onShare = { FileOps.shareFiles(context, selectedFilesInActive()) },
-                    onDuplicateTab = { addNewTab(activeSide, activeTab.path) },
-                    onNetwork = { activeOverlay = ActiveOverlay.NetworkHub(File(activeTab.path)) },
+                    onNewFolder = { showNewFolderDialog = true },
+                    onNewTextFile = { showNewTextFileDialog = true },
                     onServers = { activeOverlay = ActiveOverlay.ServersPanel(File(activeTab.path)) },
+                    onNetwork = { activeOverlay = ActiveOverlay.NetworkHub(File(activeTab.path)) },
                     onVault = { activeOverlay = ActiveOverlay.VaultPanel(File(activeTab.path)) },
                     onSync = { activeOverlay = ActiveOverlay.FolderSyncPanel(File(activeTab.path), File(oppositeTab.path)) },
-                    onDiskMap = { activeOverlay = ActiveOverlay.DiskMap(File(activeTab.path)) },
                     onApps = { activeOverlay = ActiveOverlay.AppManager },
                     onShell = { activeOverlay = ActiveOverlay.RootShellPanel(File(activeTab.path)) },
+                    onShare = { FileOps.shareFiles(context, selectedFilesInActive()) },
                     onHex = {
                         val sel = selectedFilesInActive().firstOrNull { it.isFile }
                         if (sel != null) activeOverlay = ActiveOverlay.HexViewer(sel) else toast("حدّد ملفاً لعرضه بـ Hex")
                     },
-                    onProps = { activeOverlay = ActiveOverlay.FileProperties(selectedFilesInActive().firstOrNull() ?: File(activeTab.path)) }
+                    onProps = { activeOverlay = ActiveOverlay.FileProperties(selectedFilesInActive().firstOrNull() ?: File(activeTab.path)) },
+                    onAddTab = { addNewTab(activeSide, activeTab.path) }
                 )
 
-                if (dualPaneMode || activeSide == PaneSide.RIGHT) {
-                    FilePaneSection(
-                        tabs = rightTabs, activeTabIdx = getIdx(PaneSide.RIGHT), isActiveSide = activeSide == PaneSide.RIGHT,
-                        showHidden = showHidden, sortField = sortField, sortAsc = sortAsc, refreshTick = refreshTick,
+                if (splitDualMode || activeSide == PaneSide.RIGHT) {
+                    ClassicXplorePane(
+                        rootStorage = rootStorage,
+                        tabs = rightTabs,
+                        activeTabIdx = getIdx(PaneSide.RIGHT),
+                        isActiveSide = activeSide == PaneSide.RIGHT,
+                        showHidden = showHidden,
+                        sortField = sortField,
+                        sortAsc = sortAsc,
+                        refreshTick = refreshTick,
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         onFocusSide = { activeSide = PaneSide.RIGHT },
                         onSelectTab = { idx -> rightActiveIdx = idx; activeSide = PaneSide.RIGHT },
@@ -341,10 +420,10 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
             }
         }
 
-        // All Full-Screen Overlays
+        // Full-Screen Overlays
         when (val ov = activeOverlay) {
             ActiveOverlay.None -> Unit
-            is ActiveOverlay.TextEditor -> TextEditorOverlay(ov.file, { activeOverlay = ActiveOverlay.None }, ::toast)
+            is ActiveOverlay.TextEditor -> TextEditorOverlay(ov.file, { activeOverlay = ActiveOverlay.None; refreshTick++ }, ::toast)
             is ActiveOverlay.HexViewer -> HexViewerOverlay(ov.file) { activeOverlay = ActiveOverlay.None }
             is ActiveOverlay.ImageViewer -> ImageViewerOverlay(ov.file) { activeOverlay = ActiveOverlay.None }
             is ActiveOverlay.PdfViewer -> PdfViewerOverlay(ov.file) { activeOverlay = ActiveOverlay.None }
@@ -353,7 +432,7 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
             is ActiveOverlay.DiskMap -> DiskMapOverlay(
                 ov.dir,
                 onNavigate = { targetDir ->
-                    updateActiveTab(activeSide) { it.copy(path = targetDir.absolutePath, title = targetDir.name.ifBlank { "/" }, zipBrowseFile = null) }
+                    updateActiveTab(activeSide) { it.copy(path = targetDir.absolutePath, title = targetDir.name.ifBlank { "Root" }, zipBrowseFile = null) }
                     activeOverlay = ActiveOverlay.None
                 },
                 onClose = { activeOverlay = ActiveOverlay.None }
@@ -368,10 +447,10 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
         }
 
         if (busyMessage != null) {
-            Box(Modifier.fillMaxSize().background(XploreColors.BgRoot.copy(alpha = 0.72f)), contentAlignment = Alignment.Center) {
-                Surface(color = XploreColors.BgHeader, shape = MaterialTheme.shapes.medium, border = BorderStroke(1.dp, XploreColors.Gold)) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.78f)), contentAlignment = Alignment.Center) {
+                Surface(color = XploreColors.BgHeader, shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, XploreColors.OrangeFrame)) {
                     Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(color = XploreColors.Gold, modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                        CircularProgressIndicator(color = XploreColors.OrangeFrame, modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
                         Spacer(Modifier.width(12.dp))
                         Text(busyMessage!!, color = XploreColors.TextPrimary, fontSize = 13.sp)
                     }
@@ -395,9 +474,36 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
                         toast(if (created) "تم إنشاء المجلد" else "تعذر إنشاء المجلد")
                     }
                     showNewFolderDialog = false
-                }) { Text("إنشاء", color = XploreColors.Gold) }
+                }) { Text("إنشاء", color = XploreColors.OrangeFrame) }
             },
             dismissButton = { TextButton(onClick = { showNewFolderDialog = false }) { Text("إلغاء") } }
+        )
+    }
+
+    if (showNewTextFileDialog) {
+        var name by remember { mutableStateOf("new_note.txt") }
+        AlertDialog(
+            onDismissRequest = { showNewTextFileDialog = false },
+            title = { Text("ملف نصي جديد") },
+            text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("اسم الملف") }, singleLine = true) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val clean = name.trim()
+                    if (clean.isNotEmpty()) {
+                        val f = File(activeTab.path, clean)
+                        try {
+                            if (!f.exists()) f.createNewFile()
+                            refreshTick++
+                            showNewTextFileDialog = false
+                            activeOverlay = ActiveOverlay.TextEditor(f)
+                        } catch (e: Exception) {
+                            toast("تعذر إنشاء الملف: ${e.message}")
+                            showNewTextFileDialog = false
+                        }
+                    }
+                }) { Text("إنشاء وتحرير", color = XploreColors.OrangeFrame) }
+            },
+            dismissButton = { TextButton(onClick = { showNewTextFileDialog = false }) { Text("إلغاء") } }
         )
     }
 
@@ -417,7 +523,7 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
                         toast(if (ok) "تم تغيير الاسم" else "فشلت إعادة التسمية")
                     }
                     showRenameDialog = null
-                }) { Text("حفظ", color = XploreColors.Gold) }
+                }) { Text("حفظ", color = XploreColors.OrangeFrame) }
             },
             dismissButton = { TextButton(onClick = { showRenameDialog = null }) { Text("إلغاء") } }
         )
@@ -460,12 +566,12 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
                             prefs.edit().putStringSet("bookmarks", updated.toSet()).apply()
                             toast("تمت إضافة المجلد للمفضلة")
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = XploreColors.Gold),
+                        colors = ButtonDefaults.buttonColors(containerColor = XploreColors.OrangeFrame),
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("+ إضافة التبويب الحالي", color = XploreColors.BgRoot, fontWeight = FontWeight.Bold) }
+                    ) { Text("+ إضافة التبويب الحالي", color = Color.Black, fontWeight = FontWeight.Bold) }
                     bookmarks.forEach { path ->
                         Row(
-                            Modifier.fillMaxWidth().background(XploreColors.BgPane, MaterialTheme.shapes.small)
+                            Modifier.fillMaxWidth().background(XploreColors.BgHeader, RoundedCornerShape(4.dp))
                                 .clickable { addNewTab(activeSide, path); showBookmarksDialog = false }.padding(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -489,7 +595,8 @@ fun XploreMultiTabApp(onRequestPermission: () -> Unit) {
 }
 
 @Composable
-private fun FilePaneSection(
+private fun ClassicXplorePane(
+    rootStorage: String,
     tabs: List<TabState>,
     activeTabIdx: Int,
     isActiveSide: Boolean,
@@ -506,6 +613,9 @@ private fun FilePaneSection(
     onOpenFile: (File) -> Unit
 ) {
     val tab = tabs[activeTabIdx.coerceIn(0, tabs.lastIndex)]
+    val internalStats by produceState(initialValue = StorageStats(0, 0, 0.5f, 0, 0), rootStorage, refreshTick) {
+        value = withContext(Dispatchers.IO) { readStorageStats(rootStorage) }
+    }
     val rows by produceState(
         initialValue = emptyList<TreeRowItem>(),
         tab.path, tab.expandedPaths, tab.zipBrowseFile, tab.zipInnerDir, tab.searchQuery, showHidden, sortField, sortAsc, refreshTick
@@ -517,188 +627,390 @@ private fun FilePaneSection(
     }
 
     Column(
-        modifier = modifier.background(XploreColors.BgPane)
-            .border(if (isActiveSide) 1.dp else 0.5.dp, if (isActiveSide) XploreColors.Gold.copy(alpha = 0.7f) else XploreColors.Border)
+        modifier = modifier
+            .background(XploreColors.BgPane)
             .clickable { onFocusSide() }
     ) {
+        // Multi-Tab Strip (صفحات متعددة غير محدودة بأسلوب X-plore الأسود)
         Row(
-            Modifier.fillMaxWidth().background(XploreColors.BgRoot).horizontalScroll(rememberScrollState()).padding(horizontal = 3.dp, vertical = 3.dp),
+            Modifier.fillMaxWidth().background(Color(0xFF0A0C0E)).horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             tabs.forEachIndexed { idx, t ->
                 val selected = idx == activeTabIdx
                 Row(
-                    Modifier.background(if (selected) XploreColors.BgTabActive else XploreColors.BgTabInactive, MaterialTheme.shapes.extraSmall)
-                        .border(0.7.dp, if (selected && isActiveSide) XploreColors.Gold else XploreColors.Border, MaterialTheme.shapes.extraSmall)
-                        .clickable { onSelectTab(idx) }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    Modifier
+                        .background(if (selected) XploreColors.BgTabActive else XploreColors.BgTabInactive, RoundedCornerShape(4.dp))
+                        .border(
+                            width = if (selected) 1.2.dp else 0.5.dp,
+                            color = if (selected && isActiveSide) XploreColors.OrangeFrame else XploreColors.Border,
+                            shape = RoundedCornerShape(4.dp)
+                        )
+                        .clickable { onSelectTab(idx) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(t.title, color = if (selected) XploreColors.GoldSoft else XploreColors.TextSecondary, fontSize = 10.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 88.dp))
+                    Text(
+                        t.title,
+                        color = if (selected) XploreColors.TextPrimary else XploreColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 105.dp)
+                    )
                     if (tabs.size > 1) {
-                        Spacer(Modifier.width(3.dp))
-                        Icon(Icons.Default.Close, "إغلاق", tint = XploreColors.TextSecondary, modifier = Modifier.size(12.dp).clickable { onCloseTab(idx) })
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Default.Close, "إغلاق", tint = XploreColors.TextSecondary, modifier = Modifier.size(13.dp).clickable { onCloseTab(idx) })
                     }
                 }
             }
             Box(
-                Modifier.background(XploreColors.BgHeader, MaterialTheme.shapes.extraSmall)
-                    .border(0.7.dp, XploreColors.Cyan.copy(alpha = 0.6f), MaterialTheme.shapes.extraSmall)
-                    .clickable { onAddTab() }.padding(horizontal = 6.dp, vertical = 3.dp),
+                Modifier
+                    .background(XploreColors.BgHeader, RoundedCornerShape(4.dp))
+                    .border(0.8.dp, XploreColors.TreeBlue, RoundedCornerShape(4.dp))
+                    .clickable { onAddTab() }
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
                 contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.Add, "صفحة جديدة", tint = XploreColors.Cyan, modifier = Modifier.size(14.dp)) }
+            ) {
+                Icon(Icons.Default.Add, "صفحة جديدة", tint = XploreColors.TreeBlue, modifier = Modifier.size(15.dp))
+            }
         }
 
-        Row(Modifier.fillMaxWidth().background(XploreColors.BgHeader).padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(
-                onClick = {
-                    onFocusSide()
-                    if (tab.zipBrowseFile != null) {
-                        if (tab.zipInnerDir.isEmpty()) onUpdateTab { it.copy(zipBrowseFile = null, zipInnerDir = "") }
-                        else onUpdateTab { it.copy(zipInnerDir = tab.zipInnerDir.trimEnd('/').substringBeforeLast('/', "")) }
-                    } else {
-                        val parent = File(tab.path).parentFile
-                        if (parent != null && parent.canRead()) onUpdateTab { it.copy(path = parent.absolutePath, title = parent.name.ifBlank { "/" }, selectedPaths = emptySet()) }
-                    }
-                },
-                modifier = Modifier.size(26.dp)
-            ) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "للأعلى", tint = XploreColors.Gold, modifier = Modifier.size(16.dp)) }
+        // Classic X-plore Grey Path Bar (#565A60)
+        Row(
+            Modifier.fillMaxWidth().background(XploreColors.PathBarGrey).padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                if (tab.zipBrowseFile != null) "ZIP: ${File(tab.zipBrowseFile).name}/${tab.zipInnerDir}" else tab.path,
-                color = XploreColors.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+                text = if (tab.zipBrowseFile != null) "${tab.zipBrowseFile}/${tab.zipInnerDir}" else tab.path,
+                color = XploreColors.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
-            if (tab.selectedPaths.isNotEmpty()) Text("${tab.selectedPaths.size}", color = XploreColors.Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(end = 4.dp))
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                if (tab.zipBrowseFile != null) Icons.Default.FolderZip else Icons.Default.Smartphone,
+                contentDescription = null,
+                tint = if (tab.zipBrowseFile != null) XploreColors.ZipOrange else XploreColors.StorageBarFill,
+                modifier = Modifier.size(18.dp)
+            )
         }
 
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(rows, key = { if (it.isZipEntry) "zip:${it.zipEntryName}" else it.file.absolutePath }) { row ->
-                val isSelected = !row.isZipEntry && tab.selectedPaths.contains(row.file.absolutePath)
-                Row(
-                    Modifier.fillMaxWidth().background(if (isSelected) XploreColors.BgRowSelected else XploreColors.BgPane)
-                        .clickable {
-                            onFocusSide()
-                            if (row.isZipEntry) {
-                                if (row.zipEntryIsDir) onUpdateTab { it.copy(zipInnerDir = row.zipEntryName.trimEnd('/')) }
-                            } else if (row.file.isDirectory) {
-                                onUpdateTab { it.copy(path = row.file.absolutePath, title = row.file.name.ifBlank { "/" }, selectedPaths = emptySet(), searchQuery = "") }
-                            } else onOpenFile(row.file)
-                        }
-                        .padding(start = (4 + row.depth * 14).dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (!row.isZipEntry && row.file.isDirectory) {
-                        Icon(
-                            if (row.isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
-                            "توسيع", tint = XploreColors.TextSecondary,
-                            modifier = Modifier.size(18.dp).clickable {
-                                onFocusSide()
-                                val p = row.file.absolutePath
-                                onUpdateTab { it.copy(expandedPaths = if (it.expandedPaths.contains(p)) it.expandedPaths - p else it.expandedPaths + p) }
-                            }
-                        )
-                    } else Spacer(Modifier.width(18.dp))
+        // Scrollable File List with Classic X-plore Storage Header Rows + Orange Expanded Tree Box
+        LazyColumn(Modifier.fillMaxSize().background(XploreColors.BgRoot)) {
+            // Quick Root Rows ("ذاكرة الجهاز" & "Root") just like X-plore screenshot!
+            item(key = "hdr_internal") {
+                XploreStorageRow(
+                    title = "ذاكرة الجهاز",
+                    path = rootStorage,
+                    stats = internalStats,
+                    isActive = tab.path == rootStorage && tab.zipBrowseFile == null,
+                    onClick = {
+                        onFocusSide()
+                        onUpdateTab { it.copy(path = rootStorage, title = "ذاكرة الجهاز", zipBrowseFile = null, selectedPaths = emptySet()) }
+                    }
+                )
+            }
+            item(key = "hdr_root") {
+                XploreStorageRow(
+                    title = "Root",
+                    path = "/",
+                    stats = internalStats,
+                    isActive = tab.path == "/" && tab.zipBrowseFile == null,
+                    onClick = {
+                        onFocusSide()
+                        onUpdateTab { it.copy(path = "/", title = "Root", zipBrowseFile = null, selectedPaths = emptySet()) }
+                    }
+                )
+            }
 
-                    val isDir = if (row.isZipEntry) row.zipEntryIsDir else row.file.isDirectory
-                    val displayName = if (row.isZipEntry) row.zipEntryName.trimEnd('/').substringAfterLast('/') else row.file.name
-                    val ext = displayName.substringAfterLast('.', "").lowercase()
-                    val (ico, tint) = when {
-                        isDir -> Icons.Default.Folder to XploreColors.FolderAmber
-                        ext in setOf("zip", "rar", "7z", "tar", "gz") -> Icons.Default.FolderZip to XploreColors.ZipOrange
-                        ext == "apk" -> Icons.Default.Android to XploreColors.ApkGreen
-                        ext == "pdf" -> Icons.Default.PictureAsPdf to XploreColors.Danger
-                        ext in setOf("png", "jpg", "jpeg", "webp", "gif") -> Icons.Default.Image to XploreColors.MediaPink
-                        ext in setOf("mp4", "mkv", "avi", "webm", "mp3", "wav", "flac") -> Icons.Default.PlayCircle to XploreColors.Cyan
-                        ext in setOf("db", "sqlite") -> Icons.Default.Storage to XploreColors.GoldSoft
-                        else -> Icons.Default.Description to XploreColors.TextSecondary
-                    }
-                    Icon(ico, null, tint = tint, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(displayName, color = XploreColors.TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val meta = when {
-                            row.isZipEntry && row.zipEntryIsDir -> "مجلد مضغوط"
-                            row.isZipEntry -> FileOps.formatSize(row.zipEntrySize)
-                            row.file.isDirectory -> FileOps.formatDate(row.file.lastModified())
-                            else -> "${FileOps.formatSize(row.file.length())} • ${FileOps.formatDate(row.file.lastModified())}"
+            // If browsing inside a ZIP archive, wrap its header & entries in the iconic Orange Border Box!
+            if (tab.zipBrowseFile != null) {
+                item(key = "zip_parent_box") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp, vertical = 2.dp)
+                            .border(1.5.dp, XploreColors.OrangeFrame, RoundedCornerShape(3.dp))
+                            .background(Color(0xFF0A0A0A))
+                            .clickable { onUpdateTab { it.copy(zipBrowseFile = null, zipInnerDir = "") } }
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.ArrowDropUp, null, tint = XploreColors.TreeBlue, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.FolderZip, null, tint = XploreColors.ZipOrange, modifier = Modifier.size(28.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(File(tab.zipBrowseFile).name, color = XploreColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("انقر لإغلاق الأرشيف • ${rows.size} عنصر", color = XploreColors.TextSecondary, fontSize = 10.sp)
                         }
-                        Text(meta, color = XploreColors.TextSecondary, fontSize = 9.sp, maxLines = 1)
-                    }
-                    if (!row.isZipEntry) {
-                        Box(
-                            Modifier.size(22.dp).clickable {
-                                onFocusSide()
-                                val p = row.file.absolutePath
-                                onUpdateTab { it.copy(selectedPaths = if (it.selectedPaths.contains(p)) it.selectedPaths - p else it.selectedPaths + p) }
-                            },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(if (isSelected) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank, "تحديد", tint = if (isSelected) XploreColors.Gold else XploreColors.Border, modifier = Modifier.size(16.dp))
-                        }
+                        Text(FileOps.formatSize(File(tab.zipBrowseFile).length()), color = XploreColors.TextPrimary, fontSize = 12.sp)
                     }
                 }
-                HorizontalDivider(color = XploreColors.Border.copy(alpha = 0.45f), thickness = 0.5.dp)
+            }
+
+            items(rows, key = { if (it.isZipEntry) "zip:${it.zipEntryName}" else it.file.absolutePath }) { row ->
+                val isSelected = !row.isZipEntry && tab.selectedPaths.contains(row.file.absolutePath)
+                val inOrangeBox = row.isExpanded || row.depth > 0 || tab.zipBrowseFile != null
+                val boxModifier = if (row.isExpanded) {
+                    Modifier.padding(horizontal = 2.dp).border(1.3.dp, XploreColors.OrangeFrame, RoundedCornerShape(2.dp))
+                } else if (row.depth > 0 || tab.zipBrowseFile != null) {
+                    Modifier.padding(horizontal = 2.dp).border(1.dp, XploreColors.OrangeFrame.copy(alpha = 0.65f))
+                } else {
+                    Modifier
+                }
+
+                Column(boxModifier.fillMaxWidth().background(if (isSelected) XploreColors.BgRowSelected else XploreColors.BgRoot)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onFocusSide()
+                                if (row.isZipEntry) {
+                                    if (row.zipEntryIsDir) onUpdateTab { it.copy(zipInnerDir = row.zipEntryName.trimEnd('/')) }
+                                } else if (row.file.isDirectory) {
+                                    onUpdateTab { it.copy(path = row.file.absolutePath, title = row.file.name.ifBlank { "Root" }, selectedPaths = emptySet(), searchQuery = "") }
+                                } else onOpenFile(row.file)
+                            }
+                            .padding(start = (4 + row.depth * 16).dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Iconic X-plore Blue Tree Triangle (▶ / ▲)
+                        if (!row.isZipEntry && (row.file.isDirectory || ArchiveEngine.isZipLike(row.file))) {
+                            Icon(
+                                imageVector = if (row.isExpanded) Icons.Default.ArrowDropUp else Icons.Default.PlayArrow,
+                                contentDescription = "توسيع",
+                                tint = XploreColors.TreeBlue,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable {
+                                        onFocusSide()
+                                        if (row.file.isDirectory) {
+                                            val p = row.file.absolutePath
+                                            onUpdateTab { it.copy(expandedPaths = if (it.expandedPaths.contains(p)) it.expandedPaths - p else it.expandedPaths + p) }
+                                        } else {
+                                            onOpenFile(row.file)
+                                        }
+                                    }
+                            )
+                        } else {
+                            Spacer(Modifier.width(18.dp))
+                        }
+
+                        // Large Colorful X-plore File Icon
+                        val isDir = if (row.isZipEntry) row.zipEntryIsDir else row.file.isDirectory
+                        val displayName = if (row.isZipEntry) row.zipEntryName.trimEnd('/').substringAfterLast('/') else row.file.name
+                        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                        val (ico, tint) = when {
+                            isDir -> Icons.Default.Folder to XploreColors.FolderAmber
+                            ext in setOf("zip", "rar", "7z", "tar", "gz") -> Icons.Default.FolderZip to XploreColors.ZipOrange
+                            ext == "apk" -> Icons.Default.Android to XploreColors.ApkGreen
+                            ext == "pdf" -> Icons.Default.PictureAsPdf to XploreColors.Danger
+                            ext in setOf("png", "jpg", "jpeg", "webp", "gif") -> Icons.Default.Image to XploreColors.MediaPink
+                            ext in setOf("mp4", "mkv", "avi", "webm", "mp3", "wav", "flac") -> Icons.Default.PlayCircle to XploreColors.Cyan
+                            ext in setOf("db", "sqlite") -> Icons.Default.Storage to XploreColors.GoldSoft
+                            else -> Icons.Default.Description to XploreColors.TextSecondary
+                        }
+                        Icon(ico, null, tint = tint, modifier = Modifier.size(28.dp))
+                        Spacer(Modifier.width(8.dp))
+
+                        // Bold White Base Name + Muted Grey Extension (Exact X-plore Typography)
+                        Column(Modifier.weight(1f)) {
+                            val styledName = buildAnnotatedString {
+                                if (!isDir && displayName.contains('.')) {
+                                    val base = displayName.substringBeforeLast('.')
+                                    val dotExt = "." + displayName.substringAfterLast('.')
+                                    withStyle(SpanStyle(color = XploreColors.TextPrimary, fontWeight = FontWeight.Bold)) { append(base) }
+                                    withStyle(SpanStyle(color = XploreColors.ExtMuted, fontWeight = FontWeight.Normal)) { append(dotExt) }
+                                } else {
+                                    withStyle(SpanStyle(color = XploreColors.TextPrimary, fontWeight = FontWeight.Bold)) { append(displayName) }
+                                }
+                            }
+                            Text(styledName, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = if (row.isZipEntry) (if (row.zipEntryIsDir) "مجلد مضغوط" else "ملف مضغوط") else FileOps.formatDate(row.file.lastModified()),
+                                    color = XploreColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (!isDir) {
+                                    val sz = if (row.isZipEntry) row.zipEntrySize else row.file.length()
+                                    Text(FileOps.formatSize(sz), color = XploreColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+
+                        // Iconic Big X-plore Right-Side Checkmark (✓)
+                        if (!row.isZipEntry) {
+                            Spacer(Modifier.width(6.dp))
+                            Box(
+                                Modifier
+                                    .size(30.dp)
+                                    .clickable {
+                                        onFocusSide()
+                                        val p = row.file.absolutePath
+                                        onUpdateTab { it.copy(selectedPaths = if (it.selectedPaths.contains(p)) it.selectedPaths - p else it.selectedPaths + p) }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "تحديد",
+                                    tint = if (isSelected) XploreColors.OrangeFrame else XploreColors.CheckDim,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (!inOrangeBox) {
+                        HorizontalDivider(color = XploreColors.Border, thickness = 0.6.dp)
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun XploreCenterActionBar(
-    hasSelection: Boolean,
-    inZipMode: Boolean,
-    onCopy: () -> Unit,
-    onMove: () -> Unit,
-    onNewFolder: () -> Unit,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
-    onZip: () -> Unit,
-    onShare: () -> Unit,
-    onDuplicateTab: () -> Unit,
-    onNetwork: () -> Unit,
-    onServers: () -> Unit,
-    onVault: () -> Unit,
-    onSync: () -> Unit,
-    onDiskMap: () -> Unit,
-    onApps: () -> Unit,
-    onShell: () -> Unit,
-    onHex: () -> Unit,
-    onProps: () -> Unit
+private fun XploreStorageRow(
+    title: String,
+    path: String,
+    stats: StorageStats,
+    isActive: Boolean,
+    onClick: () -> Unit
 ) {
     Column(
-        modifier = Modifier.width(44.dp).fillMaxHeight().background(XploreColors.BgCenterBar)
-            .border(0.5.dp, XploreColors.Border).verticalScroll(rememberScrollState()).padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+        Modifier
+            .fillMaxWidth()
+            .background(if (isActive) Color(0xFF0E1318) else XploreColors.BgRoot)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 7.dp)
     ) {
-        CenterBtn(Icons.Default.ContentCopy, "نسخ", if (hasSelection) XploreColors.Gold else XploreColors.TextSecondary, onCopy)
-        CenterBtn(Icons.AutoMirrored.Filled.DriveFileMove, "نقل", if (hasSelection) XploreColors.Cyan else XploreColors.TextSecondary, onMove)
-        CenterBtn(Icons.Default.CreateNewFolder, "مجلد", XploreColors.FolderAmber, onNewFolder)
-        CenterBtn(Icons.Default.Edit, "تسمية", XploreColors.TextPrimary, onRename)
-        CenterBtn(Icons.Default.Delete, "حذف", if (hasSelection) XploreColors.Danger else XploreColors.TextSecondary, onDelete)
-        CenterBtn(Icons.Default.FolderZip, if (inZipMode) "فك" else "ضغط", XploreColors.ZipOrange, onZip)
-        CenterBtn(Icons.Default.Share, "مشاركة", XploreColors.TextPrimary, onShare)
-        HorizontalDivider(color = XploreColors.Border, modifier = Modifier.padding(vertical = 2.dp))
-        CenterBtn(Icons.Default.Tab, "صفحة+", XploreColors.Cyan, onDuplicateTab)
-        CenterBtn(Icons.Default.Lan, "شبكة", XploreColors.Cyan, onNetwork)
-        CenterBtn(Icons.Default.Wifi, "خوادم", XploreColors.ApkGreen, onServers)
-        CenterBtn(Icons.Default.Lock, "خزنة", XploreColors.Purple, onVault)
-        CenterBtn(Icons.Default.Sync, "مزامنة", XploreColors.Gold, onSync)
-        CenterBtn(Icons.Default.PieChart, "مساحة", XploreColors.GoldSoft, onDiskMap)
-        CenterBtn(Icons.Default.Apps, "تطبيقات", XploreColors.ApkGreen, onApps)
-        CenterBtn(Icons.Default.Terminal, "Shell", XploreColors.FolderAmber, onShell)
-        CenterBtn(Icons.Default.Code, "Hex", XploreColors.TextSecondary, onHex)
-        CenterBtn(Icons.Default.Info, "بصمة", XploreColors.TextSecondary, onProps)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.PlayArrow, null, tint = XploreColors.TreeBlue, modifier = Modifier.size(16.dp))
+            Icon(Icons.Default.Smartphone, null, tint = XploreColors.StorageBarFill, modifier = Modifier.size(26.dp))
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, color = XploreColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                if (path != "/") {
+                    Text("📁 ${stats.dirsCount}   📄 ${stats.filesCount}", color = XploreColors.TextSecondary, fontSize = 10.sp)
+                }
+                Text(path, color = XploreColors.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Column(horizontalAlignment = Alignment.End, modifier = Modifier.width(105.dp)) {
+                Text("فارغ", color = XploreColors.TextSecondary, fontSize = 10.sp)
+                Text("${stats.freeGb}GB/${stats.totalGb}GB", color = XploreColors.TextPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(3.dp))
+                Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(XploreColors.StorageBarTrack)) {
+                    Box(Modifier.fillMaxWidth(stats.usedRatio).fillMaxHeight().background(XploreColors.StorageBarFill))
+                }
+            }
+        }
+        Spacer(Modifier.height(5.dp))
+        HorizontalDivider(color = XploreColors.Border, thickness = 0.7.dp)
     }
 }
 
 @Composable
-private fun CenterBtn(icon: ImageVector, label: String, tint: androidx.compose.ui.graphics.Color, onClick: () -> Unit) {
+private fun ClassicXploreActionBar(
+    activeSide: PaneSide,
+    hasSelection: Boolean,
+    inZipMode: Boolean,
+    onSwitchPane: () -> Unit,
+    onUpDir: () -> Unit,
+    onDiskMap: () -> Unit,
+    onRename: () -> Unit,
+    onCopy: () -> Unit,
+    onMove: () -> Unit,
+    onZip: () -> Unit,
+    onDelete: () -> Unit,
+    onNewFolder: () -> Unit,
+    onNewTextFile: () -> Unit,
+    onServers: () -> Unit,
+    onNetwork: () -> Unit,
+    onVault: () -> Unit,
+    onSync: () -> Unit,
+    onApps: () -> Unit,
+    onShell: () -> Unit,
+    onShare: () -> Unit,
+    onHex: () -> Unit,
+    onProps: () -> Unit,
+    onAddTab: () -> Unit
+) {
     Column(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 4.dp),
+        modifier = Modifier
+            .width(56.dp)
+            .fillMaxHeight()
+            .background(XploreColors.BgCenterBar)
+            .border(0.5.dp, XploreColors.Border)
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        // Big Blue Pane-Switch Arrow (Exact X-plore Signature!)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onSwitchPane)
+                .padding(vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (activeSide == PaneSide.LEFT) Icons.AutoMirrored.Filled.ArrowForward else Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "اللوح الآخر",
+                tint = XploreColors.PaneArrowBlue,
+                modifier = Modifier.size(34.dp)
+            )
+        }
+
+        ActionTile(Icons.Default.SubdirectoryArrowLeft, "أعلى الدليل", XploreColors.ApkGreen, onUpDir)
+        ActionTile(Icons.Default.PieChart, "خريطة القرص", XploreColors.GoldSoft, onDiskMap)
+        ActionTile(Icons.Default.Edit, "إعادة التسمية", XploreColors.Cyan, onRename)
+        ActionTile(Icons.Default.ContentCopy, "نسخ", if (hasSelection) XploreColors.TextPrimary else XploreColors.TextSecondary, onCopy)
+        ActionTile(Icons.AutoMirrored.Filled.DriveFileMove, "نقل", if (hasSelection) XploreColors.Cyan else XploreColors.TextSecondary, onMove)
+        ActionTile(Icons.Default.FolderZip, if (inZipMode) "فك ZIP" else "إنشاء ZIP", XploreColors.FolderAmber, onZip)
+        ActionTile(Icons.Default.Delete, "حذف", XploreColors.Danger, onDelete)
+        ActionTile(Icons.Default.CreateNewFolder, "مجلد جديد", XploreColors.FolderAmber, onNewFolder)
+        ActionTile(Icons.Default.NoteAdd, "ملف نصي جديد", XploreColors.TextPrimary, onNewTextFile)
+        ActionTile(Icons.Default.Wifi, "خادم الواي فاي", XploreColors.TreeBlue, onServers)
+        ActionTile(Icons.Default.Dns, "خادم FTP", XploreColors.Purple, onServers)
+        ActionTile(Icons.Default.Lan, "شبكة SMB", XploreColors.Cyan, onNetwork)
+        ActionTile(Icons.Default.Lock, "الخزنة", XploreColors.Purple, onVault)
+        ActionTile(Icons.Default.Sync, "مزامنة", XploreColors.Gold, onSync)
+        ActionTile(Icons.Default.Apps, "التطبيقات", XploreColors.ApkGreen, onApps)
+        ActionTile(Icons.Default.Terminal, "Shell", XploreColors.OrangeFrame, onShell)
+        ActionTile(Icons.Default.Share, "مشاركة", XploreColors.TextPrimary, onShare)
+        ActionTile(Icons.Default.Code, "Hex", XploreColors.TextSecondary, onHex)
+        ActionTile(Icons.Default.Info, "بصمات", XploreColors.TreeBlue, onProps)
+        ActionTile(Icons.Default.Tab, "صفحة +", XploreColors.OrangeFrame, onAddTab)
+    }
+}
+
+@Composable
+private fun ActionTile(icon: ImageVector, label: String, tint: Color, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(16.dp))
-        Text(label, color = XploreColors.TextSecondary, fontSize = 8.sp, maxLines = 1)
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            color = XploreColors.TextSecondary,
+            fontSize = 8.5.sp,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
